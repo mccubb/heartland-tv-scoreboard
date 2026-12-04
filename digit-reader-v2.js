@@ -90,7 +90,26 @@ function readSevenSegmentFast(image,key){
     // Its left and middle segments are still completely dark, so this
     // narrowly scoped repair distinguishes 7 from 1, 3 and 4.
     const index=bits==='1111000'&&c.w/c.h<.75?7:patterns.indexOf(bits);
-    if(index<0)break;d=String(index);
+    if(index<0)break;
+    d=String(index);
+    // Fouls only: the wide segment window can include thick side bars or
+    // a shadow inside a zero. A real eight must have a horizontal bridge
+    // through the narrow interior, not merely ink near its sides.
+    if((key==='homeFouls'||key==='awayFouls')&&(index===0||index===8)){
+     const xa=c.left+Math.floor(c.w*.36),xb=c.left+Math.ceil(c.w*.64);
+     const ya=c.top+Math.floor(c.h*.34),yb=c.top+Math.ceil(c.h*.66);
+     let bridge=0,longest=0,clear=0,rows=0;
+     for(let y=ya;y<yb;y++){
+      let dark=0;for(let x=xa;x<xb;x++)dark+=ink[y*w+x];
+      const fraction=dark/Math.max(1,xb-xa);rows++;
+      if(fraction>=.8){bridge++;longest=Math.max(longest,bridge)}else bridge=0;
+      if(fraction<=.25)clear++;
+     }
+     const minBridge=Math.max(2,Math.ceil(c.h*.035));
+     if(longest>=minBridge)d='8';
+     else if(longest===0&&clear>=Math.ceil(rows*.70))d='0';
+     else break; // Ambiguous exposure: let other cutoffs vote or hold last value.
+    }
    }
    decoded.push({component:c,digit:d});
   }
