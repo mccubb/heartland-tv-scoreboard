@@ -33,7 +33,41 @@ function readSevenSegment(image,key,legacyOnly=false){
  // Universal decoder recognizes separate LED bars and lamp clusters before
  // the connected-shape reader. Preserve legacy mode for familiar gyms.
  if(!legacyOnly&&typeof readScoreboardUniversal==='function'){
-  const universal=readScoreboardUniversal(image,key);if(universal)return universal;
+  const universal=readScoreboardUniversal(image,key);
+  if(universal){
+   // A connected zero has one tall enclosed interior, whereas eight has
+   // two short ones. Use topology only to resolve a genuine 0/8 conflict.
+   if((key==='homeFouls'||key==='awayFouls')&&universal.value===8&&typeof readSevenSegmentFast==='function'){
+    const checked=readSevenSegmentFast(image,key);
+    if(checked?.value===0){
+     const {gray}=segmentPixels(image),w=image.width,h=image.height;
+     let zeroVotes=0;
+     for(const limit of [65,85,105,125]){
+      let top=h,bottom=-1,left=w,right=-1;
+      for(let y=0;y<h;y++)for(let x=0;x<w;x++)if(gray[y*w+x]<limit){top=Math.min(top,y);bottom=Math.max(bottom,y);left=Math.min(left,x);right=Math.max(right,x)}
+      const H=bottom-top+1,W=right-left+1;if(H<9||W<4||W/H>1)continue;
+      const seen=new Uint8Array(W*H),holes=[];
+      for(let i=0;i<seen.length;i++){
+       const x=i%W,y=Math.floor(i/W);
+       if(seen[i]||gray[(y+top)*w+x+left]<limit)continue;
+       let stack=[i],area=0,t=H,b=-1,edge=false;seen[i]=1;
+       while(stack.length){
+        const n=stack.pop(),xx=n%W,yy=Math.floor(n/W);area++;t=Math.min(t,yy);b=Math.max(b,yy);
+        if(!xx||xx===W-1||!yy||yy===H-1)edge=true;
+        for(const j of [xx>0?n-1:-1,xx<W-1?n+1:-1,yy>0?n-W:-1,yy<H-1?n+W:-1]){
+         if(j<0||seen[j]||gray[(Math.floor(j/W)+top)*w+j%W+left]<limit)continue;
+         seen[j]=1;stack.push(j);
+        }
+       }
+       if(!edge&&area>=W*H*.035)holes.push({area,height:b-t+1});
+      }
+      if(holes.length===1&&holes[0].height>=H*.48)zeroVotes++;
+     }
+     if(zeroVotes>=2)return checked;
+    }
+   }
+   return universal;
+  }
   // A weak universal result must not turn into a confident legacy guess.
   const connected=typeof readSevenSegmentFast==='function'?readSevenSegmentFast(image,key):null;
   if(!connected)return null;
