@@ -1,9 +1,12 @@
 'use strict';
 const byId=id=>document.getElementById(id),keys=['homeScore','awayScore','seconds','period','homeFouls','awayFouls','homeTimeouts','awayTimeouts'];
-let config={regions:{},reader:'segments',polarity:'light',confidence:70,clockEnabled:false,quarterEnabled:false,foulsEnabled:false,timeoutsEnabled:false,device:''};
+let config={regions:{},reader:'segments',polarity:'auto',confidence:70,clockEnabled:false,quarterEnabled:false,foulsEnabled:false,timeoutsEnabled:false,device:''};
 try{const c=JSON.parse(localStorage.getItem('htv-camera')||'{}');config={...config,...c,regions:c.regions||{}}}catch(e){}
 let stream=null,worker=null,loading=null,busy=false,running=false,generation=0,selected=null,drag=null,lastTest=null,verified=false;
-let candidates={},confirmed={};const video=byId('video'),overlay=byId('overlay'),ctx=overlay.getContext('2d');
+let candidates={},confirmed={};let wakeLock=null;
+async function holdScreen(){if(!running||!navigator.wakeLock||document.visibilityState!=='visible'||wakeLock)return;try{const lock=await navigator.wakeLock.request('screen');if(!running){await lock.release();return}wakeLock=lock;lock.addEventListener('release',()=>{if(wakeLock===lock)wakeLock=null})}catch(e){}}
+function releaseScreen(){const lock=wakeLock;wakeLock=null;if(lock)lock.release().catch(()=>{})}
+document.addEventListener('visibilitychange',()=>{if(running)holdScreen()});const video=byId('video'),overlay=byId('overlay'),ctx=overlay.getContext('2d');
 const palette={homeScore:'#36d0ff',awayScore:'#ffb63b',seconds:'#70ed9a',period:'#d7a9ff',homeFouls:'#ffd86d',awayFouls:'#f19edc',homeTimeouts:'#59d8bb',awayTimeouts:'#f6a6ce'};
 function status(text){byId('status').textContent=text}
 function store(){localStorage.setItem('htv-camera',JSON.stringify(config))}
@@ -12,7 +15,7 @@ function format(key,value){return value===null?'—':key==='seconds'?Math.floor(
 function activeKeys(){return ['homeScore','awayScore',...(config.clockEnabled?['seconds']:[]),...(config.quarterEnabled&&byId('periodCrop')?['period']:[]),...(config.foulsEnabled&&byId('homeFoulsCrop')&&byId('awayFoulsCrop')?['homeFouls','awayFouls']:[]),...(config.timeoutsEnabled&&byId('homeTimeoutsCrop')&&byId('awayTimeoutsCrop')?['homeTimeouts','awayTimeouts']:[])]}
 function ready(){return stream&&video.readyState>=2&&activeKeys().every(k=>config.regions[k])}
 function buttons(){byId('test').disabled=!ready()||busy||running;byId('start').disabled=!ready()||busy||running||!verified;byId('pause').disabled=!running;byId('apply').disabled=running||busy||!lastTest||!activeKeys().some(k=>lastTest[k]?.value!=null);byId('disconnect').disabled=!stream;byId('connect').disabled=busy||running}
-function pause(message='Automatic updates paused.'){if(running&&config.clockEnabled)window.htvSmoothClock?.stopReader();running=false;generation++;candidates={};buttons();status(message)}
+function pause(message='Automatic updates paused.'){if(running&&config.clockEnabled)window.htvSmoothClock?.stopReader();running=false;releaseScreen();generation++;candidates={};buttons();status(message)}
 function invalidate(){pause('Reading areas changed. Test the readings before starting.');verified=false;lastTest=null;buttons()}
 function point(event){const b=overlay.getBoundingClientRect();return {x:Math.max(0,Math.min(1,(event.clientX-b.left)/b.width)),y:Math.max(0,Math.min(1,(event.clientY-b.top)/b.height))}}
 function renderBoxes(){if(!video.videoWidth)return;overlay.width=video.videoWidth;overlay.height=video.videoHeight;ctx.clearRect(0,0,overlay.width,overlay.height);const regions={...config.regions};if(drag)regions[selected]={x:Math.min(drag.start.x,drag.end.x),y:Math.min(drag.start.y,drag.end.y),w:Math.abs(drag.end.x-drag.start.x),h:Math.abs(drag.end.y-drag.start.y)};for(const [key,r] of Object.entries(regions)){if(!keys.includes(key))continue;ctx.strokeStyle=palette[key];ctx.lineWidth=3;ctx.strokeRect(r.x*overlay.width,r.y*overlay.height,r.w*overlay.width,r.h*overlay.height);ctx.fillStyle=palette[key];ctx.font='bold 18px Arial';ctx.fillText(key==='seconds'?'Clock':key==='period'?'Quarter':key==='homeScore'?'Left score':key==='awayScore'?'Right score':key==='homeFouls'?'Left fouls':key==='awayFouls'?'Right fouls':key==='homeTimeouts'?'Left timeouts':'Right timeouts',r.x*overlay.width+4,Math.max(20,r.y*overlay.height-6))}}
@@ -24,9 +27,14 @@ for(const button of document.querySelectorAll('[data-region]'))button.onclick=()
 async function connect(){pause();verified=false;lastTest=null;buttons();try{if(!navigator.mediaDevices?.getUserMedia)throw Error('Camera access is unavailable. Open this page in Chrome using the HTTPS link.');if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;const requested=byId('device').value;stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{...(requested?{deviceId:{exact:requested}}:{}),width:{ideal:1920},height:{ideal:1080}}});video.srcObject=stream;await video.play();const devices=await navigator.mediaDevices.enumerateDevices();byId('device').replaceChildren();for(const d of devices.filter(d=>d.kind==='videoinput')){const o=document.createElement('option');o.value=d.deviceId;o.textContent=d.label||'Camera '+(byId('device').options.length+1);byId('device').appendChild(o)}const actual=stream.getVideoTracks()[0].getSettings().deviceId;byId('device').value=actual||requested;config.device=byId('device').value;store();renderBoxes();status('Camera connected. Mark the two scores, then test.');stream.getVideoTracks()[0].addEventListener('ended',()=>disconnect('Camera disconnected. Updates paused.'))}catch(e){status(e.name==='NotAllowedError'?'Camera permission denied. Allow camera access in your browser and try again.':e.message);stream=null}buttons()}
 function disconnect(message='Camera disconnected.'){pause(message);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;verified=false;lastTest=null;ctx.clearRect(0,0,overlay.width,overlay.height);buttons()}
 async function engine(){if(worker)return worker;if(!window.Tesseract)throw Error('The reading engine did not load. Check your internet connection and reload this page.');if(!loading)loading=(async()=>{status('Loading reading engine for first use…');const w=await Tesseract.createWorker('eng',1,{logger:m=>{if(m.status?.includes('loading')||m.status?.includes('initializing'))status('Loading reading engine… '+Math.round((m.progress||0)*100)+'%')}});await w.setParameters({tessedit_char_whitelist:'0123456789:.',tessedit_pageseg_mode:Tesseract.PSM.SINGLE_LINE,user_defined_dpi:'150'});worker=w;return w})().catch(e=>{loading=null;throw e});return loading}
-function crop(frame,r){const sw=Math.max(1,Math.round(r.w*(frame.videoWidth||frame.width))),sh=Math.max(1,Math.round(r.h*(frame.videoHeight||frame.height))),scale=Math.min(6,Math.max(2,100/sh)),pad=15;const c=document.createElement('canvas');c.width=Math.round(sw*scale)+pad*2;c.height=Math.round(sh*scale)+pad*2;const x=c.getContext('2d',{willReadFrequently:true});x.fillStyle='white';x.fillRect(0,0,c.width,c.height);x.drawImage(frame,r.x*(frame.videoWidth||frame.width),r.y*(frame.videoHeight||frame.height),sw,sh,pad,pad,c.width-pad*2,c.height-pad*2);if(config.polarity!=='original'){const image=x.getImageData(pad,pad,c.width-pad*2,c.height-pad*2),p=image.data;let lo=255,hi=0;for(let i=0;i<p.length;i+=4){const v=Math.max(p[i],p[i+1],p[i+2]);lo=Math.min(lo,v);hi=Math.max(hi,v)}for(let i=0;i<p.length;i+=4){let v=255*(Math.max(p[i],p[i+1],p[i+2])-lo)/Math.max(1,hi-lo);if(config.polarity==='light')v=255-v;p[i]=p[i+1]=p[i+2]=v}x.putImageData(image,pad,pad)}return c}
+function crop(frame,r){const sw=Math.max(1,Math.round(r.w*(frame.videoWidth||frame.width))),sh=Math.max(1,Math.round(r.h*(frame.videoHeight||frame.height))),scale=Math.min(6,Math.max(2,100/sh),640/sw,240/sh),pad=15;const c=document.createElement('canvas');c.width=Math.round(sw*scale)+pad*2;c.height=Math.round(sh*scale)+pad*2;const x=c.getContext('2d',{willReadFrequently:true});x.fillStyle='white';x.fillRect(0,0,c.width,c.height);x.drawImage(frame,r.x*(frame.videoWidth||frame.width),r.y*(frame.videoHeight||frame.height),sw,sh,pad,pad,c.width-pad*2,c.height-pad*2);if(config.polarity!=='original'){const image=x.getImageData(pad,pad,c.width-pad*2,c.height-pad*2),p=image.data;let lo=255,hi=0;for(let i=0;i<p.length;i+=4){const v=Math.max(p[i],p[i+1],p[i+2]);lo=Math.min(lo,v);hi=Math.max(hi,v)}let autoLight=false;if(config.polarity==='auto'){let dark=0,light=0;const mid=(lo+hi)/2;for(let i=0;i<p.length;i+=4){if(Math.max(p[i],p[i+1],p[i+2])<mid)dark++;else light++}autoLight=dark>light}for(let i=0;i<p.length;i+=4){let v=255*(Math.max(p[i],p[i+1],p[i+2])-lo)/Math.max(1,hi-lo);if(config.polarity==='light'||(config.polarity==='auto'&&autoLight))v=255-v;p[i]=p[i+1]=p[i+2]=v}x.putImageData(image,pad,pad)}return c}
 // Read the seven lit bars directly instead of asking a text model to guess a font.
-function readSevenSegment(image,key){
+function readSevenSegment(image,key,legacyOnly=false){
+ // Universal decoder recognizes separate LED bars and lamp clusters before
+ // the connected-shape reader. Preserve legacy mode for familiar gyms.
+ if(!legacyOnly&&typeof readScoreboardUniversal==='function'){
+  const universal=readScoreboardUniversal(image,key);if(universal)return universal;
+ }
  // First try the photographed-digit-tested multi-exposure reader. Keep the
  // original OCR as fallback for fonts/exposures it cannot classify confidently.
  const verified=typeof readSevenSegmentFast==='function'?readSevenSegmentFast(image,key):null;
@@ -205,20 +213,27 @@ function medianCrop(images){const c=images[1],x=c.getContext('2d'),data=images.m
 // same decoder locally.
 const decoderWorkers=new Map();let decoderRequest=0;
 async function decodeSegments(image,key){
- if(typeof Worker==='undefined')return readSevenSegment(image,key);
+ const legacyOnly=config.reader==='legacy';
+ if(typeof Worker==='undefined')return readSevenSegment(image,key,legacyOnly);
  const lane=key==='seconds'?'clock':'scores';let entry=decoderWorkers.get(lane);
  if(!entry){
   try{
-   const code=[parseReading,segmentPixels,readSevenSegmentPass,...(typeof readSevenSegmentFast==='function'?[readSevenSegmentFast]:[]),readSevenSegment].map(fn=>fn.toString()).join('\n')+`\nonmessage=event=>{const {id,key,width,height,pixels}=event.data;try{const image={width,height,getContext:()=>({getImageData:()=>({data:pixels})})};postMessage({id,reading:readSevenSegment(image,key)})}catch(e){postMessage({id,error:e.message})}}`;
+   const code=[parseReading,segmentPixels,readSevenSegmentPass,...(typeof readSevenSegmentFast==='function'?[readSevenSegmentFast]:[]),...(typeof readScoreboardUniversal==='function'?[readScoreboardUniversal]:[]),readSevenSegment].map(fn=>fn.toString()).join('\n')+`\nonmessage=event=>{const {id,key,width,height,pixels,legacyOnly}=event.data;try{const image={width,height,getContext:()=>({getImageData:()=>({data:pixels})})};postMessage({id,reading:readSevenSegment(image,key,legacyOnly)})}catch(e){postMessage({id,error:e.message})}}`;
    const url=URL.createObjectURL(new Blob([code],{type:'text/javascript'})),worker=new Worker(url);URL.revokeObjectURL(url);
-   entry={worker,pending:new Map()};worker.onmessage=event=>{const pending=entry.pending.get(event.data.id);if(!pending)return;entry.pending.delete(event.data.id);event.data.error?pending.reject(Error(event.data.error)):pending.resolve(event.data.reading)};
-   worker.onerror=()=>{for(const pending of entry.pending.values())pending.reject(Error('Digit reader worker failed. Reload the camera reader.'));entry.pending.clear();worker.terminate();decoderWorkers.delete(lane)};
+   entry={worker,pending:new Map()};worker.onmessage=event=>{const pending=entry.pending.get(event.data.id);if(!pending)return;entry.pending.delete(event.data.id);clearTimeout(pending.timer);event.data.error?pending.reject(Error(event.data.error)):pending.resolve(event.data.reading)};
+   worker.onerror=()=>{for(const pending of entry.pending.values()){clearTimeout(pending.timer);pending.reject(Error('Digit reader worker failed; restarting.'))}entry.pending.clear();worker.terminate();if(decoderWorkers.get(lane)===entry)decoderWorkers.delete(lane)};
    decoderWorkers.set(lane,entry);
-  }catch(e){return readSevenSegment(image,key)}
+  }catch(e){return readSevenSegment(image,key,legacyOnly)}
  }
  const pixels=image.getContext('2d').getImageData(0,0,image.width,image.height).data,id=++decoderRequest;
- return new Promise((resolve,reject)=>{entry.pending.set(id,{resolve,reject});entry.worker.postMessage({id,key,width:image.width,height:image.height,pixels},[pixels.buffer])});
+ return new Promise((resolve,reject)=>{
+  const fail=error=>{for(const pending of entry.pending.values()){clearTimeout(pending.timer);pending.reject(error)}entry.pending.clear();entry.worker.terminate();if(decoderWorkers.get(lane)===entry)decoderWorkers.delete(lane)};
+  const timer=setTimeout(()=>fail(Error('Digit worker timed out; restarting.')),2000);
+  entry.pending.set(id,{resolve,reject,timer});
+  try{entry.worker.postMessage({id,key,width:image.width,height:image.height,pixels,legacyOnly},[pixels.buffer])}catch(e){fail(e)}
+ });
 }
+const previewAt={};
 async function scan(onField,fields=activeKeys()){
  const token=generation;
  if(!ready())throw Error('Connect a camera and mark both score areas first.');
@@ -226,7 +241,7 @@ async function scan(onField,fields=activeKeys()){
  const order=[...fields].sort((a,b)=>(b==='seconds')-(a==='seconds'));
  // Capture only the marked rectangles. Repeated full-HD canvases produced
  // large temporary allocations that can cause periodic collection stalls.
- for(let i=0;i<(config.reader==='segments'?3:1);i++){
+ for(let i=0;i<(config.reader!=='text'?3:1);i++){
   if(i)await new Promise(resolve=>setTimeout(resolve,50));
   if(!ready())throw Error('Camera disconnected.');
   const images={};for(const key of order)images[key]=crop(video,config.regions[key]);
@@ -235,8 +250,8 @@ async function scan(onField,fields=activeKeys()){
  const sampledAt=frames[Math.floor(frames.length/2)].time;
  const result={};for(const key of order){
   const crops=frames.map(frame=>frame.images[key]),image=crops.length===3?medianCrop(crops):crops[0];
-  const preview=byId(key+'Crop');preview.src=image.toDataURL('image/png');preview.hidden=false;let reading;
-  if(config.reader==='segments'){
+  const preview=byId(key+'Crop');if(!onField||Date.now()-(previewAt[key]||0)>=1000){preview.src=image.toDataURL('image/jpeg',.86);preview.hidden=false;previewAt[key]=Date.now()}let reading;
+  if(config.reader!=='text'){
    reading=await decodeSegments(image,key);
    // A three-frame median can erase a faint LED segment when the scoreboard
    // flickers between frames. Only when it fails, inspect original frames.
@@ -249,7 +264,7 @@ async function scan(onField,fields=activeKeys()){
     if(trials.length){
      const agreed=trials.length>=2&&trials[0].value===trials[1].value;
      const strongest=trials.sort((a,b)=>b.confidence-a.confidence)[0];
-     if(agreed||strongest.confidence>=86)
+     if(agreed||strongest.confidence>=92)
       reading={...strongest,method:(strongest.method||'Seven-segment')+' · clear-frame recovery'};
     }
    }
@@ -376,19 +391,25 @@ function apply(result,automatic){
 async function test(){if(busy)return;busy=true;buttons();const token=generation;try{const result=await scan();if(token!==generation)return;lastTest=result;verified=activeKeys().some(k=>result[k].value!==null);const complete=activeKeys().every(k=>result[k].value!==null);status(verified?(complete?'Check these numbers against the gym scoreboard. If correct, start automatic updates.':'Clear fields are ready. Start automatic updates to update those fields while retrying the others.'):'No clear fields yet. Check the crop previews and test again.')}catch(e){verified=false;status(e.message)}finally{busy=false;buttons()}}
 async function start(){
  if(!verified||!ready()||busy)return;
- running=true;candidates={};if(config.clockEnabled)window.htvSmoothClock?.startReader();const seedTime=Date.now();
+ running=true;void holdScreen();candidates={};if(config.clockEnabled)window.htvSmoothClock?.startReader();const seedTime=Date.now();
  for(const key of activeKeys())if(lastTest?.[key]?.value!=null)stable(key,lastTest[key].value,seedTime);
  const token=++generation;busy=true;buttons();status('Automatic updates on. Confirming readings…');
  const consume=(key,reading)=>{if(running&&token===generation)apply({[key]:reading},true)};
- async function loop(fields){while(running&&token===generation){
-  await scan(consume,fields);if(!running||token!==generation)break;
-  await new Promise(resolve=>setTimeout(resolve,40));
+ async function loop(fields){let failures=0;while(running&&token===generation){
+  try{await scan(consume,fields);failures=0}catch(e){
+   if(!running||token!==generation)break;
+   if(!stream||stream.getVideoTracks().every(t=>t.readyState==='ended'))throw e;
+   failures++;status('Reader recovering '+fields.join(', ')+' — '+e.message+' (retry '+failures+')');
+   await new Promise(resolve=>setTimeout(resolve,Math.min(1500,200*failures)));continue;
+  }
+  if(!running||token!==generation)break;
+  await new Promise(resolve=>setTimeout(resolve,fields.includes('seconds')?60:120));
  }}
  try{
   const fields=activeKeys();
   // Text OCR shares one engine. The default segment reader has independent
   // clock sampling, so scores and quarter can never hold up its next frame.
-  if(config.reader==='segments'&&fields.includes('seconds'))await Promise.all([loop(['seconds']),loop(fields.filter(k=>k!=='seconds'))]);
+  if(config.reader!=='text'&&fields.includes('seconds'))await Promise.all([loop(['seconds']),loop(fields.filter(k=>k!=='seconds'))]);
   else await loop(fields.sort((a,b)=>(b==='seconds')-(a==='seconds')));
  }catch(e){if(token===generation)pause('Updates paused: '+e.message)}
  finally{busy=false;buttons()}
@@ -398,7 +419,7 @@ byId('clear').onclick=()=>{invalidate();config.regions={};store();renderBoxes();
 for(const key of ['reader','polarity','confidence','clockEnabled','quarterEnabled','foulsEnabled','timeoutsEnabled']){const input=byId(key);if(!input)continue;if(key==='clockEnabled'||key==='quarterEnabled'||key==='foulsEnabled'||key==='timeoutsEnabled')input.checked=config[key];else input.value=config[key];input.onchange=()=>{invalidate();config[key]=(key==='clockEnabled'||key==='quarterEnabled'||key==='foulsEnabled'||key==='timeoutsEnabled')?input.checked:key==='confidence'?Number(input.value):input.value;store();buttons()}}
 byId('device').onchange=()=>{config.regions={};invalidate();if(stream)disconnect('Camera changed. Click Start camera and mark the new picture.');store()};
 window.addEventListener('beforeunload',()=>{running=false;if(stream)stream.getTracks().forEach(t=>t.stop());if(worker)worker.terminate();for(const entry of decoderWorkers.values())entry.worker.terminate()});
-const versionLabel=byId('readerVersion');if(versionLabel)versionLabel.textContent='Reader v14 · optional numeric timeouts · score/clock OCR unchanged';
+const versionLabel=byId('readerVersion');if(versionLabel)versionLabel.textContent='Reader v15 · universal digits · automatic recovery';
 buttons();
 
 
