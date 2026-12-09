@@ -34,6 +34,13 @@ function readSevenSegment(image,key,legacyOnly=false){
  // the connected-shape reader. Preserve legacy mode for familiar gyms.
  if(!legacyOnly&&typeof readScoreboardUniversal==='function'){
   const universal=readScoreboardUniversal(image,key);if(universal)return universal;
+  // A weak universal result must not turn into a confident legacy guess.
+  const connected=typeof readSevenSegmentFast==='function'?readSevenSegmentFast(image,key):null;
+  if(!connected)return null;
+  const prepared=segmentPixels(image);
+  const corroborating=[80,110,145,185,220].map(limit=>readSevenSegmentPass(image,key,limit,prepared)).filter(r=>r&&r.value===connected.value&&!r.alternatives);
+  if(corroborating.length>=(key==='period'?5:3))return {...connected,method:'Corroborated legacy LED digits'};
+  return null;
  }
  // First try the photographed-digit-tested multi-exposure reader. Keep the
  // original OCR as fallback for fonts/exposures it cannot classify confidently.
